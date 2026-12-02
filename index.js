@@ -1,5 +1,12 @@
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, jidNormalizedUser, Browsers } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    jidNormalizedUser,
+    Browsers,
+    fetchLatestWaWebVersion          // ⬅️ CORRIGÉ : plus besoin de fetchLatestBaileysVersion
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
@@ -140,8 +147,6 @@ const botState = {
     DIRS: { statuts: STATUS_DIR },
     cacheMessages: new Map(),
     contactNames: cleanContacts,
-    // Noms de profil temporaires : utilisés seulement quand aucun nom du
-    // carnet WhatsApp n’existe, jamais à la place d’un nom enregistré.
     profileNames: {},
     scheduleSaveContacts,
     activeIntervals: {},
@@ -150,9 +155,9 @@ const botState = {
     isSavingContacts: false,
     isSavingStatus: false,
     currentSock: null,
-            onlineUsers: new Map(),
-            presenceModes: {},
-            subscribedJids: new Set(),
+    onlineUsers: new Map(),
+    presenceModes: {},
+    subscribedJids: new Set(),
     loginMode: null
 };
 
@@ -210,11 +215,8 @@ function syncWhatsAppContacts(contacts, sock) {
         const jid = jidNormalizedUser(contact.id);
         if (isNonPersonJid(jid)) continue;
         const name = rememberContact(contact, botState) || getWhatsAppContactName(contact);
-        // Les LID servent à résoudre les appareils, mais ne doivent jamais
-        // apparaître comme des contacts séparés dans le carnet.
         if (isNonPersonJid(jid) || jid.endsWith('@lid')) continue;
         if (name && !jid.endsWith('@g.us')) {
-            // Seul `name` représente un nom réellement enregistré dans le carnet.
             if (name && botState.contactNames[jid] !== name) {
                 botState.contactNames[jid] = name;
                 setContactName(jid, name);
@@ -269,7 +271,6 @@ setInterval(() => {
             delete botState.statusCache[jid];
             continue;
         }
-        // Les statuts sont horodatés par Date.now(), donc l'expiration est en ms.
         const keptStatuses = [];
         for (const s of botState.statusCache[jid]) {
             const rawTimestamp = Number(s.timestamp || 0);
@@ -302,6 +303,25 @@ function askLoginMode() {
 }
 
 // ==========================================
+// RÉSOLUTION DE LA VERSION WHATSAPP
+// ⬅️ CORRIGÉ : uniquement fetchLatestWaWebVersion (toujours frais)
+// ==========================================
+const FALLBACK_VERSION = [2, 3000, 1056665813];
+
+async function resolveWaVersion() {
+    try {
+        const { version } = await fetchLatestWaWebVersion({});
+        if (Array.isArray(version) && version.length === 3) {
+            return version;
+        }
+    } catch (e) {
+        terminalLog('⚠', 'WHATSAPP', `fetchLatestWaWebVersion a échoué · ${e.message}`, ANSI.yellow);
+    }
+    terminalLog('⚠', 'WHATSAPP', `fallback ${FALLBACK_VERSION.join('.')}`, ANSI.yellow);
+    return FALLBACK_VERSION;
+}
+
+// ==========================================
 // MOTEUR
 // ==========================================
 let reconnectTimer = null;
@@ -315,14 +335,37 @@ async function startStealthBot() {
         terminalLog('◌', 'SYSTEM', `initialisation du noyau · tentative #${attemptCount}`);
 
         const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(__dirname, 'auth_info'));
+
+        // ⬅️ CORRIGÉ : détection d'un pairing inachevé → nettoyage
+        // (sinon au redémarrage, askLoginMode() voit creds.json et passe en "existing",
+        // ce qui provoque un faux 401 côté serveur)
+        const credsPath = path.join(AUTH_DIR, 'creds.json');
+        if (fs.existsSync(credsPath) && botState.loginMode === 'pairing') {
+            try {
+                const partial = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                if (!partial.registered) {
+                    terminalLog('↻', 'AUTH', 'pairing inachevé détecté · nettoyage', ANSI.yellow);
+                    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                }
+            } catch (_) {
+                fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+            }
+        }
+
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+        const version = await resolveWaVersion();
+        terminalLog('ℹ', 'WHATSAPP', `version ${version.join('.')} · browser ubuntu/Chrome`, ANSI.dim);
 
         const sock = makeWASocket({
             logger: pino({ level: 'silent' }),
             auth: state,
+            version,
+            // ⬅️ CORRIGÉ : plateforme WEB_BROWSER (acceptée en nouvel appairage)
+            // macOS('Desktop') → DARWIN, rejeté par WhatsApp depuis fin 2026
+            browser: Browsers.ubuntu('Chrome'),
             markOnlineOnConnect: false,
             syncFullHistory: true,
-            browser: Browsers.ubuntu('Chrome'),
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 30000,
@@ -388,13 +431,24 @@ async function startStealthBot() {
                 const isRegistered = state.creds.registered === true;
                 const pairingFailedBeforeRegistration = !isRegistered && botState.loginMode === 'pairing';
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut || pairingFailedBeforeRegistration;
-                terminalLog('↻', 'WHATSAPP', `connexion fermée · code ${statusCode || 'inconnu'} · reconnexion ${shouldReconnect ? 'prévue' : 'non'}`, ANSI.yellow);
+
+                if (statusCode === 405) {
+                    terminalLog(
+                        '✖',
+                        'WHATSAPP',
+                        'code 405 · WhatsApp refuse la négociation. Reprise dans 30 s.',
+                        ANSI.red
+                    );
+                } else {
+                    terminalLog(
+                        '↻',
+                        'WHATSAPP',
+                        `connexion fermée · code ${statusCode || 'inconnu'} · reconnexion ${shouldReconnect ? 'prévue' : 'non'}`,
+                        ANSI.yellow
+                    );
+                }
                 if (!isRegistered) PROCESS_PAIRING_REQUESTED = false;
 
-
-                // ==========================================
-                // NETTOYAGE UNIQUEMENT sur 401 / 408
-                // ==========================================
                 if ((statusCode === 401 || statusCode === 408) && isRegistered) {
                     try {
                         if (fs.existsSync(AUTH_DIR)) fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -404,19 +458,11 @@ async function startStealthBot() {
                     botState.loginMode = null;
                 }
 
-                // ==========================================
-                // DELAY
-                // ==========================================
                 let delay = 3000;
-                if (statusCode === 440) delay = 15000;
-                if (statusCode === 405 && attemptCount >= MAX_ATTEMPTS) {
-                    delay = 30000;
-                    attemptCount = 0;
-                }
-                if (statusCode === 503) delay = 5000;
-                if (statusCode === 428 && !isRegistered) {
-                    delay = 3000;
-                }
+                if (statusCode === 405) delay = 30000;
+                else if (statusCode === 440) delay = 15000;
+                else if (statusCode === 503) delay = 5000;
+                else if (statusCode === 428 && !isRegistered) delay = 3000;
 
                 if (shouldReconnect && !reconnectTimer) {
                     reconnectTimer = setTimeout(() => {
@@ -543,8 +589,6 @@ async function startStealthBot() {
             }
         });
 
-        // Selon la version de WhatsApp/Baileys, une révocation peut arriver
-        // comme messages.upsert ou comme messages.update.
         sock.ev.on('messages.update', async (updates) => {
             try { handleMessagesUpdate(updates); } catch (e) { }
             for (const item of updates || []) {
@@ -573,8 +617,6 @@ async function startStealthBot() {
             } catch (e) { }
         });
 
-        // Certaines versions transmettent les reçus "inactive" uniquement
-        // sur le flux brut du WebSocket, que Baileys ne remonte pas toujours.
         if (sock.ws?.on) {
             sock.ws.on('CB:receipt', (node) => {
                 try { handleRawReceipt(node); } catch (e) { }

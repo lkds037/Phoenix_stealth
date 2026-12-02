@@ -1,10 +1,12 @@
+// commands/sticker.js
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const { Jimp } = require('jimp');
 const pino = require('pino');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 
 const FONT_PATH = path.join(__dirname, '..', 'assets', 'Roboto-Regular.ttf');
 
@@ -13,13 +15,12 @@ module.exports = {
     aliases: ['s', 'stiker', 'stikervideo', 'sv'],
     description: 'Convertit image/vidéo en sticker (avec légende optionnelle)',
     async execute(sock, msg, botState, ctx) {
-        const myJid = `${String(botState.PHONE_NUMBER).replace(/\D/g, '')}@s.whatsapp.net`;
         console.log('🎨 [STICKER] args:', ctx.args);
 
         // Position du crop
         const argsCopy = [...ctx.args];
         let position = 'auto';
-        if (['haut', 'centre', 'bas'].includes(argsCopy[0]?.toLowerCase())) {
+        if (['haut', 'centre', 'bas', 'centre-haut'].includes(argsCopy[0]?.toLowerCase())) {
             position = argsCopy.shift().toLowerCase();
         }
         const caption = argsCopy.join(' ').trim();
@@ -41,18 +42,11 @@ module.exports = {
             if (quoted.imageMessage) {
                 mediaMsg = quoted.imageMessage;
                 mediaType = 'image';
-                sourceMsg = {
-                    key: {
-                        remoteJid: ctx.from,
-                        fromMe: false,
-                        id: m.extendedTextMessage.contextInfo.stanzaId,
-                        participant: m.extendedTextMessage.contextInfo.participant
-                    },
-                    message: quoted
-                };
             } else if (quoted.videoMessage) {
                 mediaMsg = quoted.videoMessage;
                 mediaType = 'video';
+            }
+            if (mediaMsg) {
                 sourceMsg = {
                     key: {
                         remoteJid: ctx.from,
@@ -66,18 +60,25 @@ module.exports = {
         }
 
         if (!mediaMsg) {
-            await sock.sendMessage(myJid, { text: '╭━━━〔 🎨 STICKER 〕━━━╮\n┃ ⚠️ Envoie une image ou une vidéo\n┃ avec `!sticker [position] [texte]`\n┃ Positions : haut, centre, bas\n╰━━━━━━━━━━━━━━━━━━━╯' });
+            await sock.sendMessage(ctx.from, {
+                text:
+                    '╭━━━〔 🎨 STICKER 〕━━━╮\n' +
+                    '┃ ⚠️ Envoie une image ou une vidéo\n' +
+                    '┃ avec `!sticker [position] [texte]`\n' +
+                    '┃ Positions : haut, centre, bas, centre-haut\n' +
+                    '╰━━━━━━━━━━━━━━━━━━━╯'
+            }, { quoted: msg });
             return;
         }
 
         const finalCaption = mediaType === 'video' ? '' : caption;
 
-        const tmpId = Date.now();
-        const tmpPng = path.join(os.tmpdir(), `stick_${tmpId}.png`);
-        const tmpPngCaption = path.join(os.tmpdir(), `stick_cap_${tmpId}.png`);
-        const tmpWebp = path.join(os.tmpdir(), `stick_${tmpId}.webp`);
-        const tmpVideo = path.join(os.tmpdir(), `stick_${tmpId}.mp4`);
-        const tmpTxt = path.join(os.tmpdir(), `cap_${tmpId}.txt`);
+        const uid = crypto.randomUUID();
+        const tmpPng = path.join(os.tmpdir(), `stick_${uid}.png`);
+        const tmpPngCaption = path.join(os.tmpdir(), `stick_cap_${uid}.png`);
+        const tmpWebp = path.join(os.tmpdir(), `stick_${uid}.webp`);
+        const tmpVideo = path.join(os.tmpdir(), `stick_${uid}.mp4`);
+        const tmpRecompressed = path.join(os.tmpdir(), `stick_recomp_${uid}.webp`);
 
         try {
             console.log('📥 Téléchargement...');
@@ -99,7 +100,6 @@ module.exports = {
 
                 let cropY;
                 let effectivePosition = position;
-
                 if (position === 'auto') {
                     if (ratio < 0.7) effectivePosition = 'haut';
                     else if (ratio < 1) effectivePosition = 'centre-haut';
@@ -126,18 +126,17 @@ module.exports = {
 
                 if (finalCaption) {
                     console.log('✏️ Légende :', finalCaption);
-                    addWhatsAppStyleCaption(tmpPng, tmpPngCaption, tmpTxt, finalCaption);
+                    addWhatsAppStyleCaption(tmpPng, tmpPngCaption, finalCaption);
                     execSync(
-                        `ffmpeg -y -i "${tmpPngCaption}" -vcodec libwebp -lossless 0 -q:v 80 -preset default -an -vsync 0 "${tmpWebp}"`,
+                        `ffmpeg -y -i "${tmpPngCaption}" -vcodec libwebp -lossless 0 -q:v 80 -preset default -an "${tmpWebp}"`,
                         { stdio: 'ignore' }
                     );
                 } else {
                     execSync(
-                        `ffmpeg -y -i "${tmpPng}" -vcodec libwebp -lossless 0 -q:v 80 -preset default -an -vsync 0 "${tmpWebp}"`,
+                        `ffmpeg -y -i "${tmpPng}" -vcodec libwebp -lossless 0 -q:v 80 -preset default -an "${tmpWebp}"`,
                         { stdio: 'ignore' }
                     );
                 }
-
             } else {
                 console.log('🎬 Traitement vidéo...');
                 fs.writeFileSync(tmpVideo, buffer);
@@ -147,6 +146,8 @@ module.exports = {
                     cropExpr = `(ih-min(iw\\,ih))*0.05`;
                 } else if (position === 'bas') {
                     cropExpr = `(ih-min(iw\\,ih))*0.95`;
+                } else if (position === 'centre-haut') {
+                    cropExpr = `(ih-min(iw\\,ih))*0.3`;
                 } else if (position === 'centre') {
                     cropExpr = `(ih-min(iw\\,ih))/2`;
                 } else {
@@ -160,21 +161,27 @@ module.exports = {
                     `ffmpeg -y -i "${tmpVideo}" ` +
                     `-t 10 ` +
                     `-vf "${vfFilter}" ` +
-                    `-vcodec libwebp -lossless 0 -q:v 50 -preset default -loop 0 -an -vsync 0 ` +
+                    `-vcodec libwebp -lossless 0 -q:v 50 -preset default -loop 0 -an ` +
                     `-s 512:512 "${tmpWebp}"`,
                     { stdio: 'ignore' }
                 );
 
-                try { fs.unlinkSync(tmpVideo); } catch (_) {}
-
-                const stats = fs.statSync(tmpWebp);
-                if (stats.size > 1024 * 1024) {
+                // Recompression si > 1 Mo
+                if (fs.statSync(tmpWebp).size > 1024 * 1024) {
                     console.log('⚠️ Sticker > 1 MB, recompression...');
-                    execSync(
-                        `ffmpeg -y -i "${tmpWebp}" -vcodec libwebp -lossless 0 -q:v 25 -loop 0 -an "${tmpWebp}.tmp" ` +
-                        `&& mv "${tmpWebp}.tmp" "${tmpWebp}"`,
-                        { stdio: 'ignore' }
-                    );
+                    for (const [fps, quality] of [[10, 35], [8, 25], [6, 15]]) {
+                        const compressedFilter = vfFilter.replace('fps=12', `fps=${fps}`);
+                        execSync(
+                            `ffmpeg -y -i "${tmpVideo}" -t 10 -vf "${compressedFilter}" ` +
+                            `-vcodec libwebp -lossless 0 -q:v ${quality} -preset default -loop 0 -an ` +
+                            `-s 512:512 "${tmpRecompressed}"`,
+                            { stdio: 'ignore' }
+                        );
+                        if (fs.statSync(tmpRecompressed).size <= 1024 * 1024) break;
+                    }
+                    if (fs.existsSync(tmpRecompressed)) {
+                        fs.renameSync(tmpRecompressed, tmpWebp);
+                    }
                 }
             }
 
@@ -182,7 +189,9 @@ module.exports = {
             console.log(`📦 Taille : ${(stickerBuffer.length / 1024).toFixed(1)} KB`);
 
             if (stickerBuffer.length > 1024 * 1024) {
-                await sock.sendMessage(myJid, { text: `⚠️ Sticker trop volumineux (${(stickerBuffer.length / 1024).toFixed(0)} Ko).\n📦 Limite WhatsApp : 1 Mo.` });
+                await sock.sendMessage(ctx.from, {
+                    text: `⚠️ Sticker trop volumineux (${(stickerBuffer.length / 1024).toFixed(0)} Ko).\n📦 Limite WhatsApp : 1 Mo.`
+                }, { quoted: msg });
                 return;
             }
 
@@ -192,21 +201,42 @@ module.exports = {
 
         } catch (e) {
             console.error('❌ Erreur sticker:', e.message);
-            await sock.sendMessage(myJid, { text: `⚠️ La création du sticker a échoué.\n_Raison : ${e.message}_` });
+            await sock.sendMessage(ctx.from, {
+                text: `⚠️ La création du sticker a échoué.\n_Raison : ${String(e.message).slice(0, 200)}_`
+            }, { quoted: msg });
         } finally {
-            try { if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng); } catch (_) {}
-            try { if (fs.existsSync(tmpPngCaption)) fs.unlinkSync(tmpPngCaption); } catch (_) {}
-            try { if (fs.existsSync(tmpWebp)) fs.unlinkSync(tmpWebp); } catch (_) {}
-            try { if (fs.existsSync(tmpVideo)) fs.unlinkSync(tmpVideo); } catch (_) {}
-            try { if (fs.existsSync(tmpTxt)) fs.unlinkSync(tmpTxt); } catch (_) {}
+            for (const f of [tmpPng, tmpPngCaption, tmpWebp, tmpVideo, tmpRecompressed]) {
+                try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
+            }
         }
     }
 };
 
-function addWhatsAppStyleCaption(inputPng, outputPng, txtFile, caption) {
-    fs.writeFileSync(txtFile, caption, 'utf-8');
+function addWhatsAppStyleCaption(inputPng, outputPng, caption) {
     const fontSize = caption.length > 40 ? 20 : (caption.length > 25 ? 24 : 28);
     const boxBorder = 15;
-    const filter = `drawtext=textfile='${txtFile}':fontfile='${FONT_PATH}':fontsize=${fontSize}:fontcolor=white:x=(w-text_w)/2:y=h-th-30:box=1:boxcolor=black@0.5:boxborderw=${boxBorder}:line_spacing=6`;
-    execSync(`ffmpeg -y -i "${inputPng}" -vf "${filter}" "${outputPng}"`, { stdio: 'ignore' });
+
+    const txtFile = path.join(os.tmpdir(), `cap_${crypto.randomUUID()}.txt`);
+    fs.writeFileSync(txtFile, caption, 'utf-8');
+
+    const filter = [
+        `drawtext=textfile='${txtFile.replace(/'/g, "'\\''")}'`,
+        `fontfile='${FONT_PATH.replace(/'/g, "'\\''")}'`,
+        `fontsize=${fontSize}`,
+        `fontcolor=white`,
+        `x=(w-text_w)/2`,
+        `y=h-th-30`,
+        `box=1`,
+        `boxcolor=black@0.5`,
+        `boxborderw=${boxBorder}`,
+        `line_spacing=6`
+    ].join(':');
+
+    try {
+        execFileSync('ffmpeg', ['-y', '-i', inputPng, '-vf', filter, outputPng], {
+            stdio: 'ignore'
+        });
+    } finally {
+        try { fs.unlinkSync(txtFile); } catch (_) {}
+    }
 }
